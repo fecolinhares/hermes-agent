@@ -647,12 +647,20 @@ def _free_tier_nous_row(row: dict) -> dict | None:
     return out
 
 
-def _cap_models(model_ids: list, max_models: int | None, slug: str = "") -> list:
+def _cap_models(model_ids: list, max_models: int | None, slug: str = "",
+                priority_ids: list | tuple | None = None) -> list:
     """Apply ``max_models``; rows in ``_UNCAPPED_PICKER_PROVIDERS`` show everything (``0`` still
-    means slug-only: no models)."""
+    means slug-only: no models). ``priority_ids`` — a provider's curated list — keep their slots
+    inside the cap: they lead the capped list in their own order, deduplicated, and the remaining
+    ids fill the rest of the budget (#117904)."""
     if max_models is None or (max_models and slug in _UNCAPPED_PICKER_PROVIDERS):
         return model_ids
-    return model_ids[:max_models]
+    if not priority_ids:
+        return model_ids[:max_models]
+    available = set(model_ids)
+    lead = list(dict.fromkeys(mid for mid in priority_ids if mid in available))
+    lead_set = set(lead)
+    return (lead + [mid for mid in model_ids if mid not in lead_set])[:max_models]
 
 
 def _absorb_entry_models(grp: dict, entry: dict, active_model: Any) -> None:
@@ -938,11 +946,15 @@ class _PickerBuild:
             self.builtin_endpoints.add(normed)
 
     def add_builtin_row(
-        self, slug: str, name: str, is_current: bool, model_ids: list, source: str, *, uncapped_ok: bool = True,
+        self, slug: str, name: str, is_current: bool, model_ids: list, source: str, *,
+        uncapped_ok: bool = True, priority_ids: list | tuple | None = None,
     ) -> None:
+        # Curated ids lead a capped row; a caller that prepended user-declared ids passes them
+        # first so configured models keep their place ahead of the curated head (#117904).
+        lead = self.curated.get(slug, ()) if priority_ids is None else priority_ids
         row = {
             "slug": slug, "name": name, "is_current": is_current, "is_user_defined": False,
-            "models": _cap_models(model_ids, self.max_models, slug if uncapped_ok else ""),
+            "models": _cap_models(model_ids, self.max_models, slug if uncapped_ok else "", lead),
             "total_models": len(model_ids), "source": source}
         if isinstance(self.curated.get(slug), _UnreachableModelList):
             row["unreachable"] = True
@@ -1023,7 +1035,8 @@ def _lap_lmstudio_row(b: _PickerBuild, user_providers: dict) -> None:
     from hermes_cli.model_switch import _declared_model_ids
     configured_models = _declared_model_ids(configured.get("models")) if isinstance(configured, dict) else []
     model_ids = list(dict.fromkeys([*configured_models, *b.curated.get("lmstudio", [])]))
-    b.add_builtin_row("lmstudio", get_label("lmstudio"), is_current, model_ids, "hermes")
+    b.add_builtin_row("lmstudio", get_label("lmstudio"), is_current, model_ids, "hermes",
+                      priority_ids=[*configured_models, *b.curated.get("lmstudio", ())])
 
 
 def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None:
@@ -1047,7 +1060,8 @@ def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
         pinfo = get_provider_info(mdev_id)
         display_name = pconfig.name if pconfig and pconfig.name else (pinfo.name if pinfo else mdev_id)
         b.add_builtin_row(
-            hermes_id, display_name, b.current_provider in (hermes_id, mdev_id), model_ids, "built-in")
+            hermes_id, display_name, b.current_provider in (hermes_id, mdev_id), model_ids, "built-in",
+            priority_ids=[*configured_models, *b.curated.get(hermes_id, ())])
 
 
 def _overlay_has_creds(b: _PickerBuild, pid: str, hermes_slug: str, overlay) -> bool:
@@ -1129,10 +1143,12 @@ def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
         # A providers.<overlay>.models block extends the row exactly as it does for built-in rows
         # (section 1); section 3 never emits it because this row owns the slug (#27989).
         configured = user_providers.get(hermes_slug) or user_providers.get(pid) if isinstance(user_providers, dict) else None
+        declared = _declared_model_ids(configured.get("models")) if isinstance(configured, dict) else []
         if isinstance(configured, dict):
-            model_ids = list(dict.fromkeys([*_declared_model_ids(configured.get("models")), *model_ids]))
+            model_ids = list(dict.fromkeys([*declared, *model_ids]))
         b.add_builtin_row(
-            hermes_slug, get_label(hermes_slug), b.current_provider in (hermes_slug, pid), model_ids, "hermes")
+            hermes_slug, get_label(hermes_slug), b.current_provider in (hermes_slug, pid), model_ids, "hermes",
+            priority_ids=[*declared, *b.curated.get(hermes_slug, ())])
         b.seen_slugs.add(pid.lower())
 
 

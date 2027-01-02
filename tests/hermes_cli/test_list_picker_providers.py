@@ -205,3 +205,80 @@ def test_curated_openrouter_row_keeps_free_tail_past_max_models(monkeypatch):
 
     assert rows["openrouter"]["models"] == [mid for mid, _ in curated]
     assert len(rows["deepseek"]["models"]) == 50
+
+
+def test_cap_models_keeps_curated_ids_within_the_cap(monkeypatch):
+    """#117904: a capped row keeps the provider's curated ids even when the live list buries them."""
+    live = [f"vendor/model-{index}" for index in range(6)]
+    curated = [live[5], live[3]]
+    build = model_switch_providers._PickerBuild(
+        current_provider="",
+        current_base_url="",
+        current_model="",
+        max_models=4,
+        for_picker=True,
+        force_fresh_nous_tier=False,
+        probe_custom_providers=False,
+        probe_current_custom_provider=False,
+        refresh=False,
+        excluded=set(),
+        curated={"nvidia": curated},
+    )
+    monkeypatch.setattr(build, "record_builtin_endpoint", lambda _slug: None)
+
+    build.add_builtin_row("nvidia", "NVIDIA NIM", False, live, "canonical")
+
+    assert build.results[0]["models"] == [live[5], live[3], live[0], live[1]]
+    assert build.results[0]["total_models"] == len(live)
+
+
+def test_cap_models_deduplicates_curated_ids_in_order():
+    """A repeated curated id takes one capped slot and keeps its priority order."""
+    assert model_switch_providers._cap_models(
+        ["model-a", "model-b", "model-c"], 3, "provider", ["model-b", "model-b", "model-a"],
+    ) == ["model-b", "model-a", "model-c"]
+
+
+def test_cap_models_ignores_curated_ids_outside_the_row():
+    """Curated ids the catalog no longer offers neither lead nor consume cap slots."""
+    assert model_switch_providers._cap_models(
+        ["model-a", "model-b"], 2, "provider", ["elsewhere/model", "model-b"],
+    ) == ["model-b", "model-a"]
+
+
+def test_cap_models_zero_stays_slug_only_with_curated_ids():
+    assert model_switch_providers._cap_models(["model-a"], 0, "provider", ["model-a"]) == []
+
+
+def test_cap_models_uncapped_provider_keeps_curated_priority_tail():
+    """Rows in _UNCAPPED_PICKER_PROVIDERS are returned whole, curated ids reordering nothing."""
+    assert model_switch_providers._cap_models(
+        ["model-a", "model-b"], 1, "openrouter", ["model-b"],
+    ) == ["model-a", "model-b"]
+
+
+def test_cap_models_keeps_configured_models_ahead_of_the_curated_head(monkeypatch):
+    """A providers.<builtin>.models prefix keeps its place in front when the row is capped (#117904)."""
+    live = ["vendor/model-0", "vendor/model-1", "vendor/model-2", "vendor/model-3"]
+    curated = ["vendor/model-3"]
+    build = model_switch_providers._PickerBuild(
+        current_provider="",
+        current_base_url="",
+        current_model="",
+        max_models=2,
+        for_picker=True,
+        force_fresh_nous_tier=False,
+        probe_custom_providers=False,
+        probe_current_custom_provider=False,
+        refresh=False,
+        excluded=set(),
+        curated={"nvidia": curated},
+    )
+    monkeypatch.setattr(build, "record_builtin_endpoint", lambda _slug: None)
+
+    build.add_builtin_row(
+        "nvidia", "NVIDIA NIM", False, ["my-custom-model", *live], "built-in",
+        priority_ids=["my-custom-model", *curated],
+    )
+
+    assert build.results[0]["models"] == ["my-custom-model", "vendor/model-3"]
